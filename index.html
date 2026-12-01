@@ -366,6 +366,11 @@
             color: #2e7d32;
             border-color: #2e7d32;
         }
+        #board-container #status.error, #board-container-5 #status-5.error {
+            background: #fee2e2;
+            color: #991b1b;
+            border-color: #ef4444;
+        }
         #trash-zone, #trash-zone-5 {
             position: absolute;
             top: 10px;
@@ -513,6 +518,15 @@
     </header>
 
     <div class="container">
+        <!-- Database diagnostic banner (Only visible when Firebase refuses read/write) -->
+        <div id="db-error-banner" class="hidden mb-4 p-4 rounded-lg bg-red-50 border-2 border-red-400 text-red-900 text-sm">
+            <div class="font-bold text-base mb-1">
+                <i class="fa-solid fa-triangle-exclamation text-red-600 mr-1"></i> Realtime database geblokkeerd (Firebase geeft geen lees-/schrijfrechten)
+            </div>
+            <p class="mb-2">De live uitwisseling wordt geweigerd door Firebase Realtime Database. Controleer in de Firebase Console onder <strong>Realtime Database → Rules</strong> of lezen en schrijven is toegestaan (<code>".read": true, ".write": true</code>).</p>
+            <div id="db-error-details" class="text-xs font-mono bg-white p-2 rounded border border-red-200 text-red-800"></div>
+        </div>
+
         <!-- Navigation bar (Visible when logged in) -->
         <div id="nav-bar" class="step-nav hidden">
             <button class="step-btn" onclick="showScreen(2)" id="nav-btn-2"><i class="fa-solid fa-chalkboard mr-1"></i> Digibord & Doelen</button>
@@ -552,7 +566,7 @@
                     <option value="Mike">Mike</option>
                 </select>
 
-                <button class="btn mt-2" onclick="startSession()">
+                <button id="start-lesson-btn" class="btn mt-2" onclick="startSession()">
                     <i class="fa-solid fa-right-to-bracket"></i> Start Les
                 </button>
 
@@ -980,6 +994,70 @@
         const pdfApp = initializeApp(pdfFirebaseConfig, "pdfEngineApp");
         const pdfDb = getDatabase(pdfApp);
 
+        // Actieve database voor alle realtime-uitwisseling (automatische fallback als mutatieles-q1 weigert)
+        let activeDb = db;
+        let activePrefix = 'mutatieles';
+
+        function dataPath(subPath) {
+            return `${activePrefix}/${subPath}`;
+        }
+
+        function showDbErrorBanner(errors) {
+            const banner = document.getElementById('db-error-banner');
+            const details = document.getElementById('db-error-details');
+            if (!banner || !details) return;
+            details.textContent = Array.isArray(errors) ? errors.join(' | ') : String(errors || 'Onbekende fout');
+            banner.classList.remove('hidden');
+        }
+
+        function hideDbErrorBanner() {
+            const banner = document.getElementById('db-error-banner');
+            if (banner) banner.classList.add('hidden');
+        }
+
+        async function probeDatabaseTarget(targetDb, prefix) {
+            const probeId = 'probe_' + Math.random().toString(36).slice(2) + '_' + Date.now();
+            const probeRef = ref(targetDb, `${prefix}/_probe/${probeId}`);
+            const timeoutPromise = new Promise((_, reject) =>
+                setTimeout(() => reject(new Error('Database timeout (verbinding duurde te lang)')), 3000)
+            );
+            const testPromise = (async () => {
+                await set(probeRef, { ts: Date.now() });
+                const snap = await get(probeRef);
+                await remove(probeRef).catch(() => {});
+                if (!snap.exists()) {
+                    throw new Error('Kan test-data niet teruglezen');
+                }
+            })();
+            await Promise.race([testPromise, timeoutPromise]);
+        }
+
+        async function resolveWorkingDatabase() {
+            const candidates = [
+                { targetDb: db, prefix: 'mutatieles', label: 'mutatieles-q1 (mutatieles)' },
+                { targetDb: db, prefix: 'classes/MUTATIELES1_DATA', label: 'mutatieles-q1 (classes)' },
+                { targetDb: pdfDb, prefix: 'mutatieles', label: 'speeltuin-recherche (mutatieles)' },
+                { targetDb: pdfDb, prefix: 'classes/MUTATIELES1_DATA', label: 'speeltuin-recherche (classes)' }
+            ];
+            const errors = [];
+            for (const c of candidates) {
+                try {
+                    await probeDatabaseTarget(c.targetDb, c.prefix);
+                    activeDb = c.targetDb;
+                    activePrefix = c.prefix;
+                    hideDbErrorBanner();
+                    return true;
+                } catch (err) {
+                    console.warn(`Database check mislukt (${c.label}):`, err);
+                    errors.push(`${c.label}: ${err.code || err.message || err}`);
+                }
+            }
+            activeDb = db;
+            activePrefix = 'mutatieles';
+            showDbErrorBanner(errors);
+            return false;
+        }
+
         // State Variables
         let uName = "";
         let uClass = "";
@@ -1033,6 +1111,8 @@
         let boardConnListener = null;
         let boardObjects = {};
         let boardEntries = [];
+        let boardSyncError = null;
+        let boardLocalEditId = null;
         const boardRenderers = [];
         const boardStatusUpdaters = [];
 
@@ -1059,21 +1139,29 @@
                 if (isTextBoardObj(obj)) {
                     const { x, y } = getTextCoords(obj, textIdx++);
                     const label = String(obj.text || '');
-                    ctx.font = "bold 24px Arial";
-                    ctx.fillStyle = isSel ? "#003082" : "#1e293b";
+                    ctx.font = "bold 26px 'Segoe UI', Arial, sans-serif";
+                    const textWidth = ctx.measureText(label).width;
+
+                    ctx.fillStyle = isSel ? "#dbeafe" : "#f8fafc";
+                    ctx.strokeStyle = isSel ? "#003082" : "#93c5fd";
+                    ctx.lineWidth = isSel ? 2.5 : 1.5;
+                    ctx.fillRect(x - 10, y - 30, textWidth + 20, 42);
+                    ctx.strokeRect(x - 10, y - 30, textWidth + 20, 42);
+
+                    ctx.fillStyle = "#003082";
                     ctx.fillText(label, x, y);
-                    if (isSel) {
-                        ctx.strokeStyle = "#003082";
-                        ctx.lineWidth = 1.5;
-                        ctx.strokeRect(x - 5, y - 30, ctx.measureText(label).width + 10, 40);
-                    }
                 } else if (obj.type === 'path' && Array.isArray(obj.points) && obj.points.length > 0) {
-                    ctx.strokeStyle = "#4b5563";
-                    ctx.lineWidth = 3;
+                    ctx.strokeStyle = "#334155";
+                    ctx.lineWidth = 3.5;
                     ctx.lineCap = "round";
+                    ctx.lineJoin = "round";
                     ctx.beginPath();
                     ctx.moveTo(obj.points[0].x, obj.points[0].y);
-                    obj.points.forEach(p => ctx.lineTo(p.x, p.y));
+                    if (obj.points.length === 1) {
+                        ctx.lineTo(obj.points[0].x + 0.1, obj.points[0].y + 0.1);
+                    } else {
+                        obj.points.forEach(p => ctx.lineTo(p.x, p.y));
+                    }
                     ctx.stroke();
                 }
             });
@@ -1097,6 +1185,12 @@
 
                 const prevScrollTop = listEl.scrollTop;
                 listEl.innerHTML = '';
+
+                if (boardSyncError) {
+                    listEl.innerHTML = `<span class="text-xs text-red-700 font-semibold">⚠️ Digibord kan niet laden: ${escapeHtml(boardSyncError)}</span>`;
+                    return;
+                }
+
                 if (textEntries.length === 0) {
                     listEl.innerHTML = '<span class="text-xs text-gray-500 italic">Nog geen teksten op het digibord geplaatst voor deze klas.</span>';
                     return;
@@ -1120,8 +1214,9 @@
                     delBtn.textContent = '×';
                     delBtn.onclick = () => {
                         if (!uClass) return;
-                        remove(ref(db, `mutatieles/${uClass}/board/${key}`)).catch(err => {
+                        remove(ref(activeDb, dataPath(`${uClass}/board/${key}`))).catch(err => {
                             console.error('Verwijderen van digibord-tekst mislukt:', err);
+                            window.customModal({ title: "Fout", message: "Kon tekst niet verwijderen: " + err.message });
                         });
                     };
                     chip.appendChild(delBtn);
@@ -1134,6 +1229,16 @@
 
         function redrawAllBoards() {
             boardRenderers.forEach(fn => fn());
+        }
+
+        function updateLocalBoardEntry(key, obj) {
+            boardObjects[key] = obj;
+            const idx = boardEntries.findIndex(([k]) => k === key);
+            if (idx !== -1) {
+                boardEntries[idx] = [key, obj];
+            } else {
+                boardEntries.push([key, obj]);
+            }
         }
 
         function setupBoardInstance({ canvasId, statusId, trashId, inputId, addBtnId, clearBtnId }) {
@@ -1150,6 +1255,7 @@
             let draggedId = null;
             let currentPathId = null;
             let offsetX = 0, offsetY = 0;
+            let lastRemotePushTime = 0;
 
             boardRenderers.push(() => renderSingleBoard(canvas, draggedId));
 
@@ -1158,12 +1264,18 @@
                 if (errorMsg) {
                     statusLabel.innerText = `Fout: ${errorMsg}`;
                     statusLabel.classList.remove('online');
+                    statusLabel.classList.add('error');
+                } else if (boardSyncError) {
+                    statusLabel.innerText = `Fout: ${boardSyncError}`;
+                    statusLabel.classList.remove('online');
+                    statusLabel.classList.add('error');
                 } else if (isOnline) {
                     statusLabel.innerText = "● LIVE";
+                    statusLabel.classList.remove('error');
                     statusLabel.classList.add('online');
                 } else {
                     statusLabel.innerText = "Status: Verbinden...";
-                    statusLabel.classList.remove('online');
+                    statusLabel.classList.remove('online', 'error');
                 }
             };
 
@@ -1190,10 +1302,11 @@
                 for (let i = textEntries.length - 1; i >= 0; i--) {
                     const [id, obj] = textEntries[i];
                     const coords = getTextCoords(obj, i);
-                    ctx.font = "bold 24px Arial";
+                    ctx.font = "bold 26px 'Segoe UI', Arial, sans-serif";
                     const w = ctx.measureText(String(obj.text || '')).width;
-                    if (x > coords.x - 10 && x < coords.x + w + 10 && y > coords.y - 35 && y < coords.y + 15) {
+                    if (x > coords.x - 14 && x < coords.x + w + 14 && y > coords.y - 34 && y < coords.y + 16) {
                         draggedId = id;
+                        boardLocalEditId = id;
                         isDragging = true;
                         offsetX = x - coords.x;
                         offsetY = y - coords.y;
@@ -1202,10 +1315,16 @@
                     }
                 }
                 isDrawing = true;
-                const newPathRef = push(ref(db, `mutatieles/${uClass}/board`));
+                const newPathRef = push(ref(activeDb, dataPath(`${uClass}/board`)));
                 currentPathId = newPathRef.key;
-                set(newPathRef, { type: 'path', points: [{ x, y }] }).catch(err => {
+                boardLocalEditId = currentPathId;
+                const pathObj = { type: 'path', points: [{ x, y }] };
+                updateLocalBoardEntry(currentPathId, pathObj);
+                redrawAllBoards();
+                set(newPathRef, pathObj).catch(err => {
                     console.error('Tekenen opslaan mislukt:', err);
+                    boardSyncError = err.code || err.message || 'Schrijffout';
+                    updateStatusUI(false, boardSyncError);
                 });
             };
 
@@ -1213,33 +1332,64 @@
                 if (!isDragging && !isDrawing) return;
                 if (!uClass) return;
                 const { x, y, rawX, rawY } = getPos(e);
+                const now = Date.now();
 
                 if (isDragging && draggedId) {
-                    update(ref(db, `mutatieles/${uClass}/board/${draggedId}`), { x: x - offsetX, y: y - offsetY }).catch(() => {});
+                    const newX = x - offsetX;
+                    const newY = y - offsetY;
+                    const existing = boardObjects[draggedId];
+                    if (existing) {
+                        updateLocalBoardEntry(draggedId, { ...existing, x: newX, y: newY });
+                        redrawAllBoards();
+                    }
+                    if (now - lastRemotePushTime >= 60) {
+                        lastRemotePushTime = now;
+                        update(ref(activeDb, dataPath(`${uClass}/board/${draggedId}`)), { x: newX, y: newY }).catch(() => {});
+                    }
                     const tRect = trashZone.getBoundingClientRect();
                     trashZone.classList.toggle('active', rawX > tRect.left && rawX < tRect.right && rawY > tRect.top && rawY < tRect.bottom);
                 } else if (isDrawing && currentPathId) {
                     const path = boardObjects[currentPathId];
-                    if (path && path.points) {
+                    if (path && Array.isArray(path.points)) {
                         const lastP = path.points[path.points.length - 1];
-                        if (Math.hypot(x - lastP.x, y - lastP.y) > 5) {
-                            update(ref(db, `mutatieles/${uClass}/board/${currentPathId}`), {
-                                points: [...path.points, { x, y }]
-                            }).catch(() => {});
+                        if (Math.hypot(x - lastP.x, y - lastP.y) > 4) {
+                            const updatedPoints = [...path.points, { x, y }];
+                            updateLocalBoardEntry(currentPathId, { ...path, points: updatedPoints });
+                            redrawAllBoards();
+                            if (now - lastRemotePushTime >= 80) {
+                                lastRemotePushTime = now;
+                                update(ref(activeDb, dataPath(`${uClass}/board/${currentPathId}`)), {
+                                    points: updatedPoints
+                                }).catch(() => {});
+                            }
                         }
                     }
                 }
             };
 
             const stopAction = () => {
-                if (isDragging && draggedId && trashZone.classList.contains('active') && uClass) {
-                    remove(ref(db, `mutatieles/${uClass}/board/${draggedId}`)).catch(() => {});
+                if (!isDragging && !isDrawing) return;
+
+                if (isDragging && draggedId && uClass) {
+                    if (trashZone.classList.contains('active')) {
+                        remove(ref(activeDb, dataPath(`${uClass}/board/${draggedId}`))).catch(() => {});
+                    } else if (boardObjects[draggedId]) {
+                        update(ref(activeDb, dataPath(`${uClass}/board/${draggedId}`)), {
+                            x: boardObjects[draggedId].x,
+                            y: boardObjects[draggedId].y
+                        }).catch(() => {});
+                    }
+                } else if (isDrawing && currentPathId && uClass && boardObjects[currentPathId]) {
+                    update(ref(activeDb, dataPath(`${uClass}/board/${currentPathId}`)), {
+                        points: boardObjects[currentPathId].points
+                    }).catch(() => {});
                 }
-                const wasDragging = isDragging;
+
                 isDrawing = isDragging = false;
                 draggedId = currentPathId = null;
+                boardLocalEditId = null;
                 trashZone.classList.remove('active');
-                if (wasDragging) renderSingleBoard(canvas, null);
+                redrawAllBoards();
             };
 
             canvas.addEventListener('mousedown', startAction);
@@ -1261,25 +1411,29 @@
             if (addBtn && wordInput) {
                 const addWord = () => {
                     const val = wordInput.value.trim();
-                    if (val && uClass) {
-                        const textCount = boardEntries.filter(([, obj]) => isTextBoardObj(obj)).length;
-                        const col = textCount % 3;
-                        const row = Math.floor(textCount / 3) % 6;
-                        const startX = 80 + col * 360;
-                        const startY = 90 + row * 95;
-                        push(ref(db, `mutatieles/${uClass}/board`), {
-                            type: 'text',
-                            text: val,
-                            author: uName || 'Onbekend',
-                            timestamp: Date.now(),
-                            x: startX,
-                            y: startY
-                        }).catch(err => {
-                            console.error('Tekst toevoegen aan digibord mislukt:', err);
-                            window.customModal({ title: "Fout", message: "Kon tekst niet opslaan op het digibord: " + err.message });
-                        });
-                        wordInput.value = '';
-                    }
+                    if (!val || !uClass) return;
+                    const textCount = boardEntries.filter(([, obj]) => isTextBoardObj(obj)).length;
+                    const col = textCount % 3;
+                    const row = Math.floor(textCount / 3) % 6;
+                    const startX = 80 + col * 360;
+                    const startY = 95 + row * 95;
+                    const payload = {
+                        type: 'text',
+                        text: val,
+                        author: uName || 'Onbekend',
+                        timestamp: Date.now(),
+                        x: startX,
+                        y: startY
+                    };
+                    const newRef = push(ref(activeDb, dataPath(`${uClass}/board`)));
+                    wordInput.value = '';
+                    set(newRef, payload).catch(err => {
+                        console.error('Tekst toevoegen aan digibord mislukt:', err);
+                        boardSyncError = err.code || err.message || 'Schrijffout';
+                        updateStatusUI(false, boardSyncError);
+                        renderBoardLivefeeds();
+                        window.customModal({ title: "Fout", message: "Kon tekst niet opslaan op het digibord: " + err.message });
+                    });
                 };
                 addBtn.onclick = addWord;
                 wordInput.addEventListener('keydown', (e) => {
@@ -1298,8 +1452,9 @@
                         message: "Hele bord wissen?",
                         isConfirm: true,
                         onConfirm: () => {
-                            remove(ref(db, `mutatieles/${uClass}/board`)).catch(err => {
+                            remove(ref(activeDb, dataPath(`${uClass}/board`))).catch(err => {
                                 console.error('Bord wissen mislukt:', err);
+                                window.customModal({ title: "Fout", message: "Kon bord niet wissen: " + err.message });
                             });
                         }
                     });
@@ -1334,29 +1489,38 @@
                     clearBtnId: 'clearBtn-5'
                 });
                 if (update5) boardStatusUpdaters.push(update5);
-
-                if (boardConnListener) boardConnListener();
-                boardConnListener = onValue(ref(db, ".info/connected"), (snap) => {
-                    const isOnline = !!snap.val();
-                    boardStatusUpdaters.forEach(fn => fn(isOnline));
-                });
             }
 
+            if (boardConnListener) boardConnListener();
+            boardConnListener = onValue(ref(activeDb, ".info/connected"), (snap) => {
+                const isOnline = !!snap.val();
+                boardStatusUpdaters.forEach(fn => fn(isOnline));
+            });
+
             if (boardDataListener) boardDataListener();
+            boardSyncError = null;
             boardDataListener = onValue(
-                ref(db, `mutatieles/${uClass}/board`),
+                ref(activeDb, dataPath(`${uClass}/board`)),
                 (snap) => {
+                    boardSyncError = null;
+                    const preserved = boardLocalEditId ? boardObjects[boardLocalEditId] : null;
                     boardObjects = snap.val() || {};
                     boardEntries = [];
                     snap.forEach((child) => {
                         boardEntries.push([child.key, child.val()]);
                     });
+                    if (boardLocalEditId && preserved) {
+                        updateLocalBoardEntry(boardLocalEditId, preserved);
+                    }
+                    boardStatusUpdaters.forEach(fn => fn(true));
                     redrawAllBoards();
                     renderBoardLivefeeds();
                 },
                 (err) => {
                     console.error('Digibord sync fout:', err);
-                    boardStatusUpdaters.forEach(fn => fn(false, err.message || 'Geen toegang'));
+                    boardSyncError = err.code || err.message || 'Geen toegang';
+                    boardStatusUpdaters.forEach(fn => fn(false, boardSyncError));
+                    renderBoardLivefeeds();
                 }
             );
             renderBoardLivefeeds();
@@ -1601,7 +1765,7 @@
             if (!uClass) return;
 
             if (feedbackListenerUnsub) feedbackListenerUnsub();
-            const feedbackRef = ref(db, `mutatieles/${uClass}/feedback`);
+            const feedbackRef = ref(activeDb, dataPath(`${uClass}/feedback`));
             feedbackListenerUnsub = onValue(
                 feedbackRef,
                 (snap) => {
@@ -1627,6 +1791,10 @@
                 },
                 (err) => {
                     console.error('Feedback livefeed fout:', err);
+                    const feed = document.getElementById('feedback-feed');
+                    if (feed) {
+                        feed.innerHTML = `<p class="text-sm text-red-700 font-semibold m-0 py-2">⚠️ Feedback kan niet laden: ${escapeHtml(err.code || err.message || 'Fout')}</p>`;
+                    }
                 }
             );
 
@@ -1643,7 +1811,7 @@
                     if (!uClass || !uName) return;
                     sendFeedbackBtn.disabled = true;
                     try {
-                        const newRef = push(ref(db, `mutatieles/${uClass}/feedback`));
+                        const newRef = push(ref(activeDb, dataPath(`${uClass}/feedback`)));
                         await set(newRef, {
                             author: uName,
                             text: text,
@@ -1822,7 +1990,9 @@
             const newOrder = getCurrentDragOrder();
             const expectedLength = allCases[currentCaseIndex]?.blocks.length;
             if (uClass && Array.isArray(newOrder) && newOrder.length === expectedLength) {
-                set(ref(db, `mutatieles/${uClass}/sleepopdracht/order`), newOrder);
+                set(ref(activeDb, dataPath(`${uClass}/sleepopdracht/order`)), newOrder).catch(err => {
+                    console.error('Sleepopdracht opslaan mislukt:', err);
+                });
             }
         }
 
@@ -1831,22 +2001,25 @@
             const list = document.getElementById('drag-list');
             if (list) list.innerHTML = '';
             renderedCaseIndex = -1;
-            get(ref(db, `mutatieles/${uClass}/sleepopdracht`)).then(snap => {
+            get(ref(activeDb, dataPath(`${uClass}/sleepopdracht`))).then(snap => {
                 const data = snap.val();
                 if (data && Array.isArray(data.order) && typeof data.caseIndex === 'number') {
                     currentCaseIndex = data.caseIndex;
                     renderDragItems(data.order, data.caseIndex);
                 }
-            });
+            }).catch(() => {});
         }
 
         window.shuffleOrder = function() {
             if (!uClass) return;
             const newIdx = pickRandomCaseIndex(currentCaseIndex);
             const newOrder = makeShuffledIndexes(newIdx);
-            set(ref(db, `mutatieles/${uClass}/sleepopdracht`), {
+            set(ref(activeDb, dataPath(`${uClass}/sleepopdracht`)), {
                 caseIndex: newIdx,
                 order: newOrder
+            }).catch(err => {
+                console.error('Schudden mislukt:', err);
+                window.customModal({ title: "Fout", message: "Kon casus niet synchroniseren: " + err.message });
             });
         };
 
@@ -1961,6 +2134,7 @@
 
         let kennischeckListener = null;
         let latestKennischeckData = {};
+        let kennischeckSyncError = null;
 
         function makeSafeKey(name) {
             return String(name || 'onbekend').trim().replace(/[.#$\[\]\/]/g, '_') || 'onbekend';
@@ -2061,7 +2235,7 @@
 
             try {
                 const safeKey = makeSafeKey(uName);
-                await set(ref(db, `mutatieles/${uClass}/kennischeck/${safeKey}`), {
+                await set(ref(activeDb, dataPath(`${uClass}/kennischeck/${safeKey}`)), {
                     name: uName,
                     answers: answers,
                     timestamp: Date.now()
@@ -2076,6 +2250,10 @@
                 }
             } catch (err) {
                 console.error('Inleveren mislukt:', err);
+                if (statusMsg) {
+                    statusMsg.textContent = `❌ Inleveren mislukt: ${err.code || err.message || err}`;
+                    statusMsg.className = 'mt-3 text-sm font-semibold text-center p-2.5 rounded bg-red-100 text-red-800 border border-red-300';
+                }
                 window.customModal({ title: "Fout", message: "Inleveren mislukt: " + err.message });
             } finally {
                 if (btn) btn.disabled = false;
@@ -2087,6 +2265,11 @@
             const countEl = document.getElementById('kennischeck-count');
             const filterEl = document.getElementById('kc-filter-question');
             if (!feed) return;
+
+            if (kennischeckSyncError) {
+                feed.innerHTML = `<p class="text-sm text-red-700 font-semibold p-3 text-center">⚠️ Kennischeck livefeed kan niet laden: ${escapeHtml(kennischeckSyncError)}</p>`;
+                return;
+            }
 
             const prevScrollTop = feed.scrollTop;
             const filterVal = filterEl ? filterEl.value : 'all';
@@ -2162,27 +2345,46 @@
             }
 
             if (kennischeckListener) kennischeckListener();
+            kennischeckSyncError = null;
             kennischeckListener = onValue(
-                ref(db, `mutatieles/${uClass}/kennischeck`),
+                ref(activeDb, dataPath(`${uClass}/kennischeck`)),
                 (snap) => {
+                    kennischeckSyncError = null;
                     latestKennischeckData = snap.val() || {};
                     renderKennischeckFeed();
                 },
                 (err) => {
                     console.error('Kennischeck livefeed fout:', err);
+                    kennischeckSyncError = err.code || err.message || 'Geen toegang';
+                    renderKennischeckFeed();
                 }
             );
         }
 
-        window.startSession = function() {
+        window.startSession = async function() {
             const nameInput = document.getElementById('user-name');
             const classSelect = document.getElementById('user-class');
+            const startBtn = document.getElementById('start-lesson-btn');
             uName = nameInput.value.trim();
             uClass = classSelect.value;
 
             if (!uName || !uClass) {
                 window.customModal({ title: "Inloggen mislukt", message: "Vul a.u.b. je naam in en kies een NATO-klas." });
                 return;
+            }
+
+            if (startBtn) {
+                startBtn.disabled = true;
+                startBtn.innerHTML = '<i class="fa-solid fa-spinner animate-spin"></i> Verbinden met klas...';
+            }
+
+            try {
+                await resolveWorkingDatabase();
+            } finally {
+                if (startBtn) {
+                    startBtn.disabled = false;
+                    startBtn.innerHTML = '<i class="fa-solid fa-right-to-bracket"></i> Start Les';
+                }
             }
 
             document.getElementById('banner-user-name').textContent = uName;
@@ -2220,7 +2422,7 @@
             const activeNavBtn = document.getElementById('nav-btn-' + n);
             if (activeNavBtn) activeNavBtn.classList.add('active');
 
-            document.querySelectorAll('.container > div:not(#nav-bar)').forEach(d => d.classList.add('hidden'));
+            document.querySelectorAll('.container > div:not(#nav-bar):not(#db-error-banner)').forEach(d => d.classList.add('hidden'));
             const el = document.getElementById('screen-' + n);
             if (el) el.classList.remove('hidden');
 
@@ -2230,25 +2432,35 @@
             }
 
             if (n === 3) {
-                const sleepRef = ref(db, `mutatieles/${uClass}/sleepopdracht`);
+                const sleepRef = ref(activeDb, dataPath(`${uClass}/sleepopdracht`));
                 if (dragListener) dragListener();
-                dragListener = onValue(sleepRef, (snap) => {
-                    const data = snap.val();
-                    let caseIndex = data?.caseIndex;
-                    let order = data?.order;
-                    const validCaseIndex = Number.isInteger(caseIndex) && caseIndex >= 0 && caseIndex < allCases.length;
-                    const expectedLen = validCaseIndex ? allCases[caseIndex].blocks.length : 0;
-                    const validOrder = Array.isArray(order) && order.length === expectedLen && order.every(x => Number.isInteger(x) && x >= 0 && x < expectedLen);
+                dragListener = onValue(
+                    sleepRef,
+                    (snap) => {
+                        const data = snap.val();
+                        let caseIndex = data?.caseIndex;
+                        let order = data?.order;
+                        const validCaseIndex = Number.isInteger(caseIndex) && caseIndex >= 0 && caseIndex < allCases.length;
+                        const expectedLen = validCaseIndex ? allCases[caseIndex].blocks.length : 0;
+                        const validOrder = Array.isArray(order) && order.length === expectedLen && order.every(x => Number.isInteger(x) && x >= 0 && x < expectedLen);
 
-                    if (!validCaseIndex || !validOrder) {
-                        const newIdx = pickRandomCaseIndex();
-                        const newOrder = makeShuffledIndexes(newIdx);
-                        set(sleepRef, { caseIndex: newIdx, order: newOrder });
-                        return;
+                        if (!validCaseIndex || !validOrder) {
+                            const newIdx = pickRandomCaseIndex();
+                            const newOrder = makeShuffledIndexes(newIdx);
+                            set(sleepRef, { caseIndex: newIdx, order: newOrder }).catch(err => {
+                                console.error('Sleepopdracht init mislukt:', err);
+                            });
+                            return;
+                        }
+                        currentCaseIndex = caseIndex;
+                        if (!isDraggingLocally) renderDragItems(order, caseIndex);
+                    },
+                    (err) => {
+                        console.error('Sleepopdracht sync fout:', err);
+                        const titleEl = document.getElementById('case-title');
+                        if (titleEl) titleEl.textContent = `⚠️ Kan casus niet laden: ${err.code || err.message || 'Fout'}`;
                     }
-                    currentCaseIndex = caseIndex;
-                    if (!isDraggingLocally) renderDragItems(order, caseIndex);
-                });
+                );
             }
 
             if (n === 4) renderQuiz();
@@ -2270,8 +2482,11 @@
                 message: `Weet je zeker dat je ALLE data voor klas ${c} wilt wissen (inclusief PDF)? Dit kan niet ongedaan worden gemaakt.`,
                 isConfirm: true,
                 onConfirm: () => {
-                    remove(ref(db, `mutatieles/${c}`));
-                    remove(ref(pdfDb, `classes/${c.toUpperCase()}/mutatieles1_pdf`));
+                    remove(ref(db, `mutatieles/${c}`)).catch(() => {});
+                    remove(ref(db, `classes/MUTATIELES1_DATA/${c}`)).catch(() => {});
+                    remove(ref(pdfDb, `mutatieles/${c}`)).catch(() => {});
+                    remove(ref(pdfDb, `classes/MUTATIELES1_DATA/${c}`)).catch(() => {});
+                    remove(ref(pdfDb, `classes/${c.toUpperCase()}/mutatieles1_pdf`)).catch(() => {});
                     window.customModal({ title: "Gereset", message: `Alle data (inclusief PDF) voor klas ${c} is succesvol gewist.` });
                 }
             });
@@ -2314,7 +2529,7 @@
 
                 try {
                     const safeStudentKey = makeSafeKey(uName);
-                    await update(ref(db, `mutatieles/${uClass}/live/${safeStudentKey}`), {
+                    await update(ref(activeDb, dataPath(`${uClass}/live/${safeStudentKey}`)), {
                         name: uName,
                         text: finalText,
                         mutation1: m1,
@@ -2334,8 +2549,13 @@
         }
 
         // Livefeed Non-Disruptive Reconciliation logic (Scherm 5 & Scherm 6)
-        function renderLiveFeedInto(feed, data, prefix) {
+        function renderLiveFeedInto(feed, data, prefix, errorText = null) {
             if (!feed) return;
+
+            if (errorText) {
+                feed.innerHTML = `<p class="text-sm text-red-700 font-semibold p-3 text-center">⚠️ Livefeed kan niet laden: ${escapeHtml(errorText)}</p>`;
+                return;
+            }
 
             const prevScrollTop = feed.scrollTop;
             const activeEl = document.activeElement;
@@ -2422,7 +2642,7 @@
 
             if (classFeedListener) classFeedListener();
             classFeedListener = onValue(
-                ref(db, `mutatieles/${uClass}/live`),
+                ref(activeDb, dataPath(`${uClass}/live`)),
                 (snap) => {
                     const data = snap.val() || {};
                     renderLiveFeedInto(document.getElementById('class-feed'), data, '6');
@@ -2430,6 +2650,9 @@
                 },
                 (err) => {
                     console.error('Live feed mutaties fout:', err);
+                    const errMsg = err.code || err.message || 'Geen toegang';
+                    renderLiveFeedInto(document.getElementById('class-feed'), {}, '6', errMsg);
+                    renderLiveFeedInto(document.getElementById('class-feed-5'), {}, '5', errMsg);
                 }
             );
         }
@@ -2462,7 +2685,7 @@
 
                 btn.disabled = true;
                 try {
-                    const newRef = push(ref(db, `mutatieles/${uClass}/live/${student}/reactions`));
+                    const newRef = push(ref(activeDb, dataPath(`${uClass}/live/${student}/reactions`)));
                     await set(newRef, {
                         author: uName,
                         text: text,
@@ -2495,10 +2718,11 @@
 
         // ===== AUDIO UPLOAD & MEDIA (M4A BROWSER + GESYNCHRONISEERDE PLAYER) =====
         let audioInitDone = false;
+        let audioDataListener = null;
+        let audioOffsetListener = null;
+
         function initAudioFeatures() {
-            if (audioInitDone) return;
             if (!uClass) return;
-            audioInitDone = true;
 
             const audioInput = document.getElementById('audio-file-input');
             const browseBtn = document.getElementById('browse-audio-btn');
@@ -2525,7 +2749,10 @@
             let lastAppliedCommandId = null;
             let syncPublishTimer = null;
 
-            onValue(ref(db, '.info/serverTimeOffset'), (snap) => {
+            const getAudioRef = () => ref(activeDb, dataPath(`${uClass}/currentAudio`));
+
+            if (audioOffsetListener) audioOffsetListener();
+            audioOffsetListener = onValue(ref(activeDb, '.info/serverTimeOffset'), (snap) => {
                 serverTimeOffset = snap.val() || 0;
             });
 
@@ -2642,13 +2869,11 @@
                 }
             }
 
-            const currentAudioRef = ref(db, `mutatieles/${uClass}/currentAudio`);
-
             function broadcastPlaybackState(isPlaying, position) {
                 if (!uClass || !currentAudioData) return;
                 const cmdId = 'cmd_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
                 lastAppliedCommandId = cmdId;
-                update(currentAudioRef, {
+                update(getAudioRef(), {
                     isPlaying: !!isPlaying,
                     position: Number(position) || 0,
                     updatedAt: serverTimestamp(),
@@ -2702,137 +2927,231 @@
                 return await Promise.race([uploadPromise, timeoutPromise]);
             }
 
-            audioPlayer.addEventListener('error', () => {
-                if (!loadedTrackId) return;
-                const err = audioPlayer.error;
-                let msg = 'Kan dit audiobestand niet afspelen in deze browser.';
-                if (err) {
-                    if (err.code === 1) msg = 'Laden van audio afgebroken.';
-                    else if (err.code === 2) msg = 'Netwerkfout bij laden van de audio.';
-                    else if (err.code === 3) msg = 'Fout bij decoderen van het .m4a bestand (mogelijk Apple Lossless of niet-ondersteunde codec).';
-                    else if (err.code === 4) msg = 'Audioformaat of codec wordt niet ondersteund door deze browser.';
-                }
-                showStatus('⚠️ ' + msg, '#721c24');
-            });
+            if (!audioInitDone) {
+                audioInitDone = true;
 
-            audioPlayer.addEventListener('loadedmetadata', () => {
-                if (currentAudioData && Number.isFinite(audioPlayer.duration)) {
-                    showStatus(`✅ '${currentAudioData.fileName || 'audiobestand'}' gereed (${formatDuration(audioPlayer.duration)}) — druk op "Speel af op alle apparaten" of Play.`, '#155724');
-                }
-                if (pendingRemoteState) {
-                    const targetTime = computeTargetTime(pendingRemoteState);
-                    const shouldPlay = !!pendingRemoteState.isPlaying;
-                    pendingRemoteState = null;
-                    applyRemotePlayback(shouldPlay, targetTime);
-                }
-            });
+                audioPlayer.addEventListener('error', () => {
+                    if (!loadedTrackId) return;
+                    const err = audioPlayer.error;
+                    let msg = 'Kan dit audiobestand niet afspelen in deze browser.';
+                    if (err) {
+                        if (err.code === 1) msg = 'Laden van audio afgebroken.';
+                        else if (err.code === 2) msg = 'Netwerkfout bij laden van de audio.';
+                        else if (err.code === 3) msg = 'Fout bij decoderen van het .m4a bestand (mogelijk Apple Lossless of niet-ondersteunde codec).';
+                        else if (err.code === 4) msg = 'Audioformaat of codec wordt niet ondersteund door deze browser.';
+                    }
+                    showStatus('⚠️ ' + msg, '#721c24');
+                });
 
-            audioPlayer.addEventListener('play', scheduleMasterBroadcast);
-            audioPlayer.addEventListener('pause', scheduleMasterBroadcast);
-            audioPlayer.addEventListener('seeked', scheduleMasterBroadcast);
-            audioPlayer.addEventListener('ended', () => {
-                if (masterToggle && masterToggle.checked && !isRemoteSyncing && currentAudioData) {
-                    broadcastPlaybackState(false, 0);
-                }
-            });
-
-            if (playAllBtn) {
-                playAllBtn.addEventListener('click', () => {
-                    if (!currentAudioData) return;
-                    if (masterToggle) masterToggle.checked = true;
-                    isRemoteSyncing = true;
-                    try {
-                        if (audioPlayer.ended || (Number.isFinite(audioPlayer.duration) && audioPlayer.currentTime >= audioPlayer.duration - 0.5)) {
-                            audioPlayer.currentTime = 0;
-                        }
-                        const pos = audioPlayer.currentTime || 0;
-                        const playPromise = audioPlayer.play();
-                        if (playPromise && typeof playPromise.then === 'function') {
-                            playPromise.catch((err) => {
-                                console.error('Afspelen mislukt:', err);
-                                showStatus('⚠️ Afspelen mislukt: ' + (err?.message || err), '#721c24');
-                            });
-                        }
-                        broadcastPlaybackState(true, pos);
-                        hideUnlockBtn();
-                    } finally {
-                        setTimeout(() => { isRemoteSyncing = false; }, 250);
+                audioPlayer.addEventListener('loadedmetadata', () => {
+                    if (currentAudioData && Number.isFinite(audioPlayer.duration)) {
+                        showStatus(`✅ '${currentAudioData.fileName || 'audiobestand'}' gereed (${formatDuration(audioPlayer.duration)}) — druk op "Speel af op alle apparaten" of Play.`, '#155724');
+                    }
+                    if (pendingRemoteState) {
+                        const targetTime = computeTargetTime(pendingRemoteState);
+                        const shouldPlay = !!pendingRemoteState.isPlaying;
+                        pendingRemoteState = null;
+                        applyRemotePlayback(shouldPlay, targetTime);
                     }
                 });
-            }
 
-            if (pauseAllBtn) {
-                pauseAllBtn.addEventListener('click', () => {
-                    if (!currentAudioData) return;
-                    if (masterToggle) masterToggle.checked = true;
-                    isRemoteSyncing = true;
-                    try {
-                        audioPlayer.pause();
-                        broadcastPlaybackState(false, audioPlayer.currentTime || 0);
-                    } finally {
-                        setTimeout(() => { isRemoteSyncing = false; }, 250);
-                    }
-                });
-            }
-
-            if (stopAllBtn) {
-                stopAllBtn.addEventListener('click', () => {
-                    if (!currentAudioData) return;
-                    if (masterToggle) masterToggle.checked = true;
-                    isRemoteSyncing = true;
-                    try {
-                        audioPlayer.pause();
-                        audioPlayer.currentTime = 0;
+                audioPlayer.addEventListener('play', scheduleMasterBroadcast);
+                audioPlayer.addEventListener('pause', scheduleMasterBroadcast);
+                audioPlayer.addEventListener('seeked', scheduleMasterBroadcast);
+                audioPlayer.addEventListener('ended', () => {
+                    if (masterToggle && masterToggle.checked && !isRemoteSyncing && currentAudioData) {
                         broadcastPlaybackState(false, 0);
-                    } finally {
-                        setTimeout(() => { isRemoteSyncing = false; }, 250);
                     }
                 });
-            }
 
-            if (removeBtn) {
-                removeBtn.addEventListener('click', () => {
-                    if (!currentAudioData || !uClass) return;
-                    const fileName = currentAudioData.fileName || 'dit audiobestand';
-                    window.customModal({
-                        title: "Bestand verwijderen",
-                        message: `Weet je zeker dat je "${fileName}" wilt verwijderen voor de klas?`,
-                        isConfirm: true,
-                        onConfirm: async () => {
-                            removeBtn.disabled = true;
-                            const oldStoragePath = currentAudioData?.storagePath;
-                            try {
-                                isRemoteSyncing = true;
-                                audioPlayer.pause();
-                                if (oldStoragePath) {
-                                    try {
-                                        await deleteObject(storageRef(storage, oldStoragePath));
-                                    } catch (storageErr) {
-                                        console.warn('Storage bestand verwijderen overgeslagen:', storageErr);
-                                    }
-                                }
-                                await remove(currentAudioRef);
-                                audioInput.value = '';
-                            } catch (err) {
-                                console.error('Verwijderen mislukt:', err);
-                                showStatus(`Fout bij verwijderen: ${err.message}`, '#721c24');
-                            } finally {
-                                setTimeout(() => { isRemoteSyncing = false; }, 250);
+                if (playAllBtn) {
+                    playAllBtn.addEventListener('click', () => {
+                        if (!currentAudioData) return;
+                        if (masterToggle) masterToggle.checked = true;
+                        isRemoteSyncing = true;
+                        try {
+                            if (audioPlayer.ended || (Number.isFinite(audioPlayer.duration) && audioPlayer.currentTime >= audioPlayer.duration - 0.5)) {
+                                audioPlayer.currentTime = 0;
                             }
+                            const pos = audioPlayer.currentTime || 0;
+                            const playPromise = audioPlayer.play();
+                            if (playPromise && typeof playPromise.then === 'function') {
+                                playPromise.catch((err) => {
+                                    console.error('Afspelen mislukt:', err);
+                                    showStatus('⚠️ Afspelen mislukt: ' + (err?.message || err), '#721c24');
+                                });
+                            }
+                            broadcastPlaybackState(true, pos);
+                            hideUnlockBtn();
+                        } finally {
+                            setTimeout(() => { isRemoteSyncing = false; }, 250);
                         }
                     });
+                }
+
+                if (pauseAllBtn) {
+                    pauseAllBtn.addEventListener('click', () => {
+                        if (!currentAudioData) return;
+                        if (masterToggle) masterToggle.checked = true;
+                        isRemoteSyncing = true;
+                        try {
+                            audioPlayer.pause();
+                            broadcastPlaybackState(false, audioPlayer.currentTime || 0);
+                        } finally {
+                            setTimeout(() => { isRemoteSyncing = false; }, 250);
+                        }
+                    });
+                }
+
+                if (stopAllBtn) {
+                    stopAllBtn.addEventListener('click', () => {
+                        if (!currentAudioData) return;
+                        if (masterToggle) masterToggle.checked = true;
+                        isRemoteSyncing = true;
+                        try {
+                            audioPlayer.pause();
+                            audioPlayer.currentTime = 0;
+                            broadcastPlaybackState(false, 0);
+                        } finally {
+                            setTimeout(() => { isRemoteSyncing = false; }, 250);
+                        }
+                    });
+                }
+
+                if (removeBtn) {
+                    removeBtn.addEventListener('click', () => {
+                        if (!currentAudioData || !uClass) return;
+                        const fileName = currentAudioData.fileName || 'dit audiobestand';
+                        window.customModal({
+                            title: "Bestand verwijderen",
+                            message: `Weet je zeker dat je "${fileName}" wilt verwijderen voor de klas?`,
+                            isConfirm: true,
+                            onConfirm: async () => {
+                                removeBtn.disabled = true;
+                                const oldStoragePath = currentAudioData?.storagePath;
+                                try {
+                                    isRemoteSyncing = true;
+                                    audioPlayer.pause();
+                                    if (oldStoragePath) {
+                                        try {
+                                            await deleteObject(storageRef(storage, oldStoragePath));
+                                        } catch (storageErr) {
+                                            console.warn('Storage bestand verwijderen overgeslagen:', storageErr);
+                                        }
+                                    }
+                                    await remove(getAudioRef());
+                                    audioInput.value = '';
+                                } catch (err) {
+                                    console.error('Verwijderen mislukt:', err);
+                                    showStatus(`Fout bij verwijderen: ${err.message}`, '#721c24');
+                                } finally {
+                                    setTimeout(() => { isRemoteSyncing = false; }, 250);
+                                }
+                            }
+                        });
+                    });
+                }
+
+                if (unlockBtn) {
+                    unlockBtn.addEventListener('click', () => {
+                        if (!currentAudioData) return;
+                        const targetTime = computeTargetTime(currentAudioData);
+                        applyRemotePlayback(true, targetTime);
+                    });
+                }
+
+                browseBtn.addEventListener('click', () => {
+                    audioInput.click();
+                });
+
+                audioInput.addEventListener('change', async () => {
+                    const file = audioInput.files[0];
+                    if (!file) return;
+                    if (!uClass) {
+                        window.customModal({ title: "Attentie", message: "Log eerst in met je naam en klas." });
+                        audioInput.value = '';
+                        return;
+                    }
+
+                    const lowerName = file.name.toLowerCase();
+                    const isAudio = lowerName.endsWith('.m4a') || lowerName.endsWith('.mp4') || lowerName.endsWith('.mp3') || lowerName.endsWith('.wav') || lowerName.endsWith('.aac') || lowerName.endsWith('.ogg') || (file.type && file.type.startsWith('audio/'));
+                    if (!isAudio) {
+                        window.customModal({ title: "Ongeldig bestand", message: "Kies a.u.b. een geldig .m4a audiobestand vanaf je computer of memorystick." });
+                        audioInput.value = '';
+                        return;
+                    }
+
+                    if (selectedNameEl) selectedNameEl.textContent = file.name;
+                    browseBtn.disabled = true;
+                    showStatus(`Bezig met laden van '${file.name}' naar alle ingelogde apparaten...`, '#0c5460');
+
+                    const oldStoragePath = currentAudioData?.storagePath || null;
+
+                    try {
+                        const mimeType = lowerName.endsWith('.m4a')
+                            ? 'audio/mp4'
+                            : (file.type || 'audio/mp4');
+
+                        let url = null;
+                        let chunks = null;
+                        let newStoragePath = null;
+
+                        try {
+                            const path = `classes/${uClass}/audio/${Date.now()}_${file.name}`;
+                            url = await tryStorageUpload(path, file, mimeType);
+                            newStoragePath = path;
+                        } catch (storageErr) {
+                            console.warn('Firebase Storage upload mislukt, probeer RTDB chunks fallback:', storageErr);
+                            if (file.size <= 10 * 1024 * 1024) {
+                                const b64 = await readFileAsBase64(file);
+                                chunks = splitIntoChunks(b64, 512000);
+                            } else {
+                                throw new Error('Storage upload mislukt en bestand is groter dan 10 MB.');
+                            }
+                        }
+
+                        if (masterToggle) masterToggle.checked = true;
+                        const trackId = 'track_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+                        const cmdId = 'cmd_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+
+                        const payload = {
+                            fileName: file.name,
+                            mimeType: mimeType,
+                            uploadedBy: uName || 'onbekend',
+                            trackId: trackId,
+                            isPlaying: false,
+                            position: 0,
+                            updatedAt: serverTimestamp(),
+                            sender: clientId,
+                            commandId: cmdId
+                        };
+
+                        if (url) {
+                            payload.url = url;
+                            payload.storagePath = newStoragePath;
+                        } else {
+                            payload.chunks = chunks;
+                        }
+
+                        await set(getAudioRef(), payload);
+
+                        if (oldStoragePath && oldStoragePath !== newStoragePath) {
+                            deleteObject(storageRef(storage, oldStoragePath)).catch(() => {});
+                        }
+
+                        showStatus(`✅ '${file.name}' geladen! Druk op "Speel af op alle apparaten" (of Play).`, '#155724');
+                    } catch (err) {
+                        console.error('M4A laden mislukt:', err);
+                        showStatus(`Fout bij laden van '${file.name}': ${err.message}`, '#721c24');
+                    } finally {
+                        browseBtn.disabled = false;
+                        audioInput.value = '';
+                    }
                 });
             }
 
-            if (unlockBtn) {
-                unlockBtn.addEventListener('click', () => {
-                    if (!currentAudioData) return;
-                    const targetTime = computeTargetTime(currentAudioData);
-                    applyRemotePlayback(true, targetTime);
-                });
-            }
-
-            onValue(currentAudioRef, (snap) => {
+            if (audioDataListener) audioDataListener();
+            audioDataListener = onValue(getAudioRef(), (snap) => {
                 const raw = snap.val();
                 let data = null;
 
@@ -2925,95 +3244,9 @@
                         updatedAt: data.updatedAt || null
                     };
                 }
-            });
-
-            browseBtn.addEventListener('click', () => {
-                audioInput.click();
-            });
-
-            audioInput.addEventListener('change', async () => {
-                const file = audioInput.files[0];
-                if (!file) return;
-                if (!uClass) {
-                    window.customModal({ title: "Attentie", message: "Log eerst in met je naam en klas." });
-                    audioInput.value = '';
-                    return;
-                }
-
-                const lowerName = file.name.toLowerCase();
-                const isAudio = lowerName.endsWith('.m4a') || lowerName.endsWith('.mp4') || lowerName.endsWith('.mp3') || lowerName.endsWith('.wav') || lowerName.endsWith('.aac') || lowerName.endsWith('.ogg') || (file.type && file.type.startsWith('audio/'));
-                if (!isAudio) {
-                    window.customModal({ title: "Ongeldig bestand", message: "Kies a.u.b. een geldig .m4a audiobestand vanaf je computer of memorystick." });
-                    audioInput.value = '';
-                    return;
-                }
-
-                if (selectedNameEl) selectedNameEl.textContent = file.name;
-                browseBtn.disabled = true;
-                showStatus(`Bezig met laden van '${file.name}' naar alle ingelogde apparaten...`, '#0c5460');
-
-                const oldStoragePath = currentAudioData?.storagePath || null;
-
-                try {
-                    const mimeType = lowerName.endsWith('.m4a')
-                        ? 'audio/mp4'
-                        : (file.type || 'audio/mp4');
-
-                    let url = null;
-                    let chunks = null;
-                    let newStoragePath = null;
-
-                    try {
-                        const path = `classes/${uClass}/audio/${Date.now()}_${file.name}`;
-                        url = await tryStorageUpload(path, file, mimeType);
-                        newStoragePath = path;
-                    } catch (storageErr) {
-                        console.warn('Firebase Storage upload mislukt, probeer RTDB chunks fallback:', storageErr);
-                        if (file.size <= 10 * 1024 * 1024) {
-                            const b64 = await readFileAsBase64(file);
-                            chunks = splitIntoChunks(b64, 512000);
-                        } else {
-                            throw new Error('Storage upload mislukt en bestand is groter dan 10 MB.');
-                        }
-                    }
-
-                    if (masterToggle) masterToggle.checked = true;
-                    const trackId = 'track_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
-                    const cmdId = 'cmd_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
-
-                    const payload = {
-                        fileName: file.name,
-                        mimeType: mimeType,
-                        uploadedBy: uName || 'onbekend',
-                        trackId: trackId,
-                        isPlaying: false,
-                        position: 0,
-                        updatedAt: serverTimestamp(),
-                        sender: clientId,
-                        commandId: cmdId
-                    };
-
-                    if (url) {
-                        payload.url = url;
-                        payload.storagePath = newStoragePath;
-                    } else {
-                        payload.chunks = chunks;
-                    }
-
-                    await set(currentAudioRef, payload);
-
-                    if (oldStoragePath && oldStoragePath !== newStoragePath) {
-                        deleteObject(storageRef(storage, oldStoragePath)).catch(() => {});
-                    }
-
-                    showStatus(`✅ '${file.name}' geladen! Druk op "Speel af op alle apparaten" (of Play).`, '#155724');
-                } catch (err) {
-                    console.error('M4A laden mislukt:', err);
-                    showStatus(`Fout bij laden van '${file.name}': ${err.message}`, '#721c24');
-                } finally {
-                    browseBtn.disabled = false;
-                    audioInput.value = '';
-                }
+            }, (err) => {
+                console.error('Audio sync fout:', err);
+                showStatus(`⚠️ Audio-sync geblokkeerd: ${err.code || err.message}`, '#721c24');
             });
         }
     </script>
